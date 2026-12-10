@@ -658,3 +658,173 @@ export async function deleteDocumentsCore(documentIds: string[]): Promise<{ succ
     return { success: false, error: err?.message || "Failed to delete documents." };
   }
 }
+
+export interface RecordPaymentCoreInput {
+  amount: number;
+  payment_method: "bank_transfer" | "cash" | "card" | "other";
+  transaction_reference?: string;
+  payment_date: string;
+  notes?: string;
+  recorded_by_email?: string;
+}
+
+export interface RecordPaymentCoreResult {
+  success: boolean;
+  receiptId?: string;
+  receiptNumber?: string;
+  newStatus?: string;
+  balanceDue?: number;
+  error?: string;
+}
+
+/**
+ * Records a payment against an invoice, updates its paid balance & status,
+ * creates a linked receipt document, and records a non-blocking version snapshot.
+ */
+export async function recordPaymentCore(
+  invoiceId: string,
+  input: RecordPaymentCoreInput
+): Promise<RecordPaymentCoreResult> {
+  try {
+    const supabase = await getDocumentDbClient();
+    const amount = Number(input.amount);
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { success: false, error: "Payment amount must be greater than zero." };
+    }
+
+    const { data: invoice, error: invFetchErr } = await supabase
+      .from("documents")
+      .select("*")
+      .eq("id", invoiceId)
+      .single<DocumentRow>();
+
+    if (invFetchErr || !invoice) {
+      return { success: false, error: "Invoice not found." };
+    }
+
+    if (invoice.document_type !== "invoice") {
+      return { success: false, error: "Payments can only be recorded against invoices." };
+    }
+
+    const totalAed = Number(invoice.total_aed ?? 0);
+    const currentPaid = Number(invoice.amount_paid_aed ?? 0);
+    const newAmountPaid = Math.round((currentPaid + amount) * 100) / 100;
+    const newStatus = newAmountPaid >= totalAed ? "paid" : "partially_paid";
+
+    const { error: invoiceUpdateError } = await supabase
+      .from("documents")
+      .update({ amount_paid_aed: newAmountPaid, status: newStatus })
+      .eq("id", invoiceId);
+
+    if (invoiceUpdateError) {
+      return { success: false, error: invoiceUpdateError.message };
+    }
+
+    let docNumber: string;
+    try {
+      docNumber = await getNextDocumentNumber("receipt");
+    } catch {
+      docNumber = `MAS-RC-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`;
+    }
+
+    const { data: template } = await supabase
+      .from("document_templates")
+      .select("id")
+      .eq("document_type", "receipt")
+      .eq("is_default", true)
+      .maybeSingle();
+
+    const paymentDate = input.payment_date || new Date().toISOString().split("T")[0];
+
+    const { data: receipt, error: receiptError } = await supabase
+      .from("documents")
+      .insert({
+        document_type: "receipt",
+        document_number: docNumber,
+        status: "issued",
+        client_name: invoice.client_name,
+        client_email: invoice.client_email,
+        client_phone: invoice.client_phone,
+        client_country: invoice.client_country,
+        source_document_id: invoice.id,
+        booking_reference: invoice.booking_reference,
+        subtotal_aed: amount,
+        discount_aed: 0,
+        tax_aed: 0,
+        total_aed: amount,
+        amount_paid_aed: 0,
+        issue_date: paymentDate,
+        payment_method: input.payment_method || "bank_transfer",
+        transaction_reference: input.transaction_reference?.trim() || null,
+        payment_date: paymentDate,
+        notes: input.notes?.trim() || null,
+        template_id: template?.id ?? null,
+      })
+      .select("id, document_number")
+      .single();
+
+    if (receiptError || !receipt) {
+      return { success: false, error: receiptError?.message ?? "Failed to create receipt." };
+    }
+
+    // Non-blocking invoice snapshot in document_versions
+    try {
+      const [{ data: updatedDoc }, { data: items }, { data: lastVersion }] = await Promise.all([
+        supabase.from("documents").select("*").eq("id", invoiceId).single(),
+        supabase.from("document_items").select("*").eq("document_id", invoiceId).order("display_order", { ascending: true }),
+        supabase
+          .from("document_versions")
+          .select("version_number")
+          .eq("document_id", invoiceId)
+          .order("version_number", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+
+      if (updatedDoc) {
+        const nextVersion = (lastVersion?.version_number ?? 0) + 1;
+        await supabase.from("document_versions").insert({
+          document_id: invoiceId,
+          version_number: nextVersion,
+          status_at_version: updatedDoc.status,
+          snapshot: { document: updatedDoc, items: items ?? [] },
+          created_by: null,
+        });
+      }
+    } catch (verErr: any) {
+      console.warn("[recordPaymentCore] Non-blocking version snapshot warning:", verErr?.message);
+    }
+
+    // Non-blocking audit log
+    try {
+      await (supabase as any).from("admin_audit_logs").insert({
+        admin_email: input.recorded_by_email || "admin@masaarholidays.com",
+        action: "record_invoice_payment",
+        resource_type: "document",
+        resource_id: invoiceId,
+        details: {
+          invoice_number: invoice.document_number,
+          receipt_id: receipt.id,
+          receipt_number: receipt.document_number,
+          amount_aed: amount,
+          payment_method: input.payment_method,
+          new_status: newStatus,
+        },
+      });
+    } catch {
+      // ignore non-blocking audit failures
+    }
+
+    return {
+      success: true,
+      receiptId: receipt.id,
+      receiptNumber: receipt.document_number,
+      newStatus,
+      balanceDue: Math.round((totalAed - newAmountPaid) * 100) / 100,
+    };
+  } catch (err: any) {
+    console.error("[recordPaymentCore] Error:", err);
+    return { success: false, error: err?.message || "Failed to record payment." };
+  }
+}

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { PageHeader, Card, PrimaryButton, SecondaryButton, GoldButton, Badge, Field, inputClass } from "@/components/admin/ui";
-import { recordPayment, type RecordPaymentInput } from "@/app/admin/(dashboard)/documents/actions";
+import type { RecordPaymentInput } from "@/app/admin/(dashboard)/documents/actions";
 import type { DocumentRow } from "@/lib/types/database";
 
 const PAYMENT_METHOD_LABEL: Record<string, string> = {
@@ -70,15 +70,39 @@ export function RecordPaymentPanel({
 
     setIsPending(true);
     try {
-      const res = await recordPayment(invoice.id, input);
-      if (!res.success) {
-        setResult({ type: "error", text: res.error || "Failed to record payment." });
+      const response = await fetch(`/api/admin/documents/${invoice.id}/record-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      });
+
+      const rawText = await response.text();
+      let res: {
+        success?: boolean;
+        receiptId?: string;
+        receiptNumber?: string;
+        error?: string;
+      } | null = null;
+      try {
+        res = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        // non-JSON response
+      }
+
+      if (!response.ok || !res?.success) {
+        const message =
+          res?.error && !res.error.includes("Minified React error")
+            ? res.error
+            : `Failed to record payment (Status ${response.status}). Please try again.`;
+        setResult({ type: "error", text: message });
         return;
       }
+
       setResult({
         type: "success",
         text: `Payment of AED ${money(parsed)} recorded. Receipt ${res.receiptNumber || ""} generated.`,
       });
+      router.refresh();
       setTimeout(() => {
         if (res.receiptId) {
           router.push(`/admin/documents/receipts/${res.receiptId}`);
@@ -87,7 +111,11 @@ export function RecordPaymentPanel({
         }
       }, 1200);
     } catch (err: any) {
-      setResult({ type: "error", text: err instanceof Error ? err.message : "Something went wrong." });
+      const msg =
+        err instanceof Error && !err.message.includes("Minified React error")
+          ? err.message
+          : "Unable to record payment. Please check your connection and try again.";
+      setResult({ type: "error", text: msg });
     } finally {
       setIsPending(false);
     }
